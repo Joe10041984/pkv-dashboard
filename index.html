@@ -2181,7 +2181,8 @@ class Component extends DCLogic {
   }
 
   // KI-Aufruf: eingebaute Umgebung (Claude hier) oder eigener Anthropic-Key (selbst gehostet)
-  async kiComplete(req) {
+  // opt.modell / opt.effort gelten nur für den eigenen Key; die eingebaute Umgebung wählt ihr Modell selbst
+  async kiComplete(req, opt = {}) {
     if (window.claude && window.claude.complete) return window.claude.complete(req);
     const key = this.state.sync && this.state.sync.aiKey;
     const r = await fetch('https://api.anthropic.com/v1/messages', {
@@ -2189,17 +2190,31 @@ class Component extends DCLogic {
       headers: {
         'x-api-key': key,
         'anthropic-version': '2023-06-01',
+        'anthropic-beta': 'server-side-fallback-2026-07-01',
         'anthropic-dangerous-direct-browser-access': 'true',
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ model: 'claude-sonnet-4-5', max_tokens: req.max_tokens, system: req.system, messages: req.messages })
+      body: JSON.stringify({
+        model: opt.modell || 'claude-sonnet-5-6',
+        // Das Modell denkt immer mit, und das zählt zum Limit — daher deutlich mehr als die reine Antwortlänge (req.max_tokens)
+        max_tokens: 16000,
+        output_config: { effort: opt.effort || 'low' },
+        fallbacks: 'default', // bei Ablehnung durch Sicherheitsfilter ggf. automatisch anderes Modell
+        system: req.system,
+        messages: req.messages
+      })
     });
     if (!r.ok) {
-      const detail = r.status === 401 ? ' — API-Key ungültig?' : r.status === 429 ? ' — Limit erreicht, kurz warten.' : r.status === 400 ? ' — Guthaben aufgebraucht?' : '';
+      let meldung = '';
+      try { meldung = ((await r.json()).error || {}).message || ''; } catch (e) {}
+      const detail = r.status === 401 ? ' — API-Key ungültig?' : r.status === 429 ? ' — Limit erreicht, kurz warten.'
+        : /credit balance/i.test(meldung) ? ' — Guthaben aufgebraucht.' : meldung ? ' — ' + meldung : '';
       throw new Error('Anthropic-Fehler ' + r.status + detail);
     }
     const j = await r.json();
-    return (j.content || []).map(c => c.text || '').join('');
+    if (j.stop_reason === 'refusal') throw new Error('Die KI hat die Auswertung dieses Dokuments abgelehnt.');
+    if (j.stop_reason === 'max_tokens') throw new Error('KI-Antwort wurde abgeschnitten (Längenlimit erreicht).');
+    return (j.content || []).filter(c => c.type === 'text').map(c => c.text).join('');
   }
 
   async ausleseBeleg() {
@@ -2236,7 +2251,7 @@ class Component extends DCLogic {
           role: 'user',
           content: 'Extrahiere aus folgendem Rechnungstext:\nWICHTIG bei Apotheken-Rezepten (Privatrezept mit Apothekenstempel/-aufdruck): "empfaenger" ist die APOTHEKE (aus Stempel/Aufdruck erkennbar), NICHT der verordnende Arzt; "betrag" ist der von der Apotheke aufgedruckte Abgabepreis (Summe der Medikamentenpreise); "datum" ist das Abgabedatum der Apotheke; "art" ist "Medikamente".\n{\n "empfaenger": "Name des Behandlers/der Praxis/Apotheke (kurz, z. B. Dr. Anna Muster)",\n "adresse": "Straße Nr, PLZ Ort des Behandlers",\n "behandlungsdatum": "YYYY-MM-DD (frühestes Behandlungs-/Leistungs-/Kaufdatum)",\n "rechnungsdatum": "YYYY-MM-DD oder null",\n "betrag": Gesamt-Rechnungsbetrag als Zahl,\n "art": eine von: Arztbesuch | Zahnarztbesuch | Medikamente | Heilmittel | Hilfsmittel | Stationäre Behandlung | Sonstiges,\n "positionen": [{"ziffer": "GOÄ/GOZ-Nummer", "betrag": Endbetrag der Position als Zahl}] — nur bei Arzt-/Zahnarztrechnungen mit Gebührenziffern, sonst [],\n "fachrichtung": "medizinische Fachrichtung des Behandlers, aus Briefkopf/Titel ableitbar (z. B. Allgemeinmedizin, Orthopädie, Zahnmedizin, Dermatologie, Apotheke), sonst null",\n "diagnosen": [{"code": "ICD-10-Code falls angegeben, sonst null", "text": "Diagnose im Wortlaut der Rechnung"}] — nur tatsächlich in der Rechnung genannte Diagnosen, sonst [],\n "medikamente": [{"name": "Medikamentenname mit Stärke, z. B. Ibuprofen 600 mg", "dosierung": "Dosierungsangabe falls auf dem Rezept, z. B. 1-0-1, sonst null"}] — nur bei Rezepten/Apothekenbelegen mit erkennbaren Medikamenten, sonst []\n}\nFehlende Werte als null.\n\nRECHNUNGSTEXT:\n' + text
         }]
-      });
+      }, { modell: 'claude-opus-5-6', effort: 'medium' }); // Opus wegen der Gebührenziffern
       const jm = antwort.match(/\{[\s\S]*\}/);
       if (!jm) { setStatus('Auswertung fehlgeschlagen — Antwort war nicht lesbar.', 'fehler'); return; }
       const d = JSON.parse(jm[0]);
